@@ -1,5 +1,5 @@
 """
-Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 16: etiquetas de clientes, avisos con foto, fondo del chat)
+Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 17: cierre por inactividad, menú sin 'no entendí', texto en la foto, reconocimiento menos rígido)
 
 VARIABLES DE ENTORNO (en Render: Environment)
   WHATSAPP_TOKEN   token permanente de Meta                          (obligatoria)
@@ -398,6 +398,7 @@ def iniciar_db():
         _agregar_columna(con, "conversaciones", "espera", "TEXT NOT NULL DEFAULT ''")
         _agregar_columna(con, "conversaciones", "etiquetas", "TEXT NOT NULL DEFAULT ''")  # "Arcilla|Cemento"
         _agregar_columna(con, "conversaciones", "no_avisos", "INTEGER NOT NULL DEFAULT 0")  # 1 = pidió no recibir avisos
+        _agregar_columna(con, "conversaciones", "cierre_aviso", "DOUBLE PRECISION NOT NULL DEFAULT 0")  # hora del "¿seguís ahí?" (-1 = ya cerrada)
         con.execute("DELETE FROM vistos WHERE ts < ?", (time.time() - 3 * 86400,))
         con.execute("DELETE FROM carrito WHERE ts < ?", (time.time() - 7 * 86400,))
     log.info("Base de datos lista (%s)", "Supabase" if USA_PG else DB_PATH)
@@ -885,7 +886,7 @@ def registrar(numero, quien, tipo="text", texto="", archivo="", nombre_archivo="
         prev = vista_previa(quien, tipo, texto)
         if quien == "cliente":
             con.execute(
-                "UPDATE conversaciones SET ultimo=?, ultimo_cliente=?, no_leidos=no_leidos+1, ult_texto=? "
+                "UPDATE conversaciones SET ultimo=?, ultimo_cliente=?, no_leidos=no_leidos+1, ult_texto=?, cierre_aviso=0 "
                 "WHERE numero=?",
                 (t, t, prev, numero),
             )
@@ -1623,6 +1624,167 @@ def derivar(numero, motivo, mensaje):
     decir(numero, mensaje)
 
 
+# =====================================================================
+# 7c) RECONOCIMIENTO MENOS RÍGIDO: ¿el cliente pide algo más específico de lo que tenemos cargado?
+# =====================================================================
+_SIN_VALOR_CRUDO = """
+disculpa disculpe disculpen perdon perdona perdonen buenas buenos dias tardes noches hola
+tenes tiene tienen tenia tenian tendra tendran tendras tenemos tengo tenga tengan hay venden vende vendes vendemos
+necesito necesitas necesitaba necesitamos necesitan quiero queres quiere quieren quisiera quisiese queria queremos
+busco buscas buscamos buscando buscaba consulta consultar consulto consultas pregunta preguntar preguntaba favor gracias
+podes puedo pueden puede podria podrian podrias saber ver mostrar mostrame mandame pasame decime avisame fijate
+stock disponible disponibles algun alguna algunos algunas alguno ahi aca aqui hoy ayer manana ahora tambien ademas
+ustedes usted bien buen bueno buena cuanto cuantos cuantas cual cuales como cuando donde porque esto esta estos estas
+ese esa eso esos esas aquel otro otra otros otras algo nada todo toda todos todas mismo misma cosa cosas tipo
+marca modelo medida medidas grande grandes chico chica chicos chicas mediano mediana comprar compro llevar llevo
+estoy estamos estan sera serian seria tanto tanta unos unas entre desde hasta sobre pero aunque solo solamente
+cada mas menos muy todavia siempre nunca alguien nadie producto productos articulo articulos material materiales
+casa obra trabajo local negocio cliente
+blanco blanca negro negra gris rojo roja azul verde amarillo marron naranja celeste rosa violeta dorado plateado
+metro metros mts centimetro centimetros milimetro milimetros litro litros kilo kilos kilogramos gramos pulgada pulgadas
+bolsa bolsas caja cajas rollo rollos unidad unidades pieza piezas par pares juego juegos
+"""
+SIN_VALOR = set()
+for _w in _SIN_VALOR_CRUDO.split():
+    SIN_VALOR.add(_w)
+    SIN_VALOR.add(raiz(_w))
+CONSULTA_PRODUCTO = ("tenes", "tienen", "tiene", "tendran", "tendras", "venden", "vende", "hay", "busco", "buscando",
+                     "necesito", "necesitaba", "quiero", "queria", "quisiera", "consulta", "consulto", "stock",
+                     "disponible", "trabajan con", "manejan")
+DERIVACION_NO_CARGADO = ("Ese producto puntual no lo tengo cargado en mi catálogo todavía 🔎 "
+                         "Se lo paso a un vendedor para que te confirme si lo tenemos. 🔔 Te responde por acá.")
+
+
+def _vocabulario_conocido():
+    voc = set()
+    for pr in catalogo_todo():
+        for term in pr["terms"]:
+            voc.update(palabras_clave(term))
+    for grupo in (PALABRAS_VENDEDOR, PALABRAS_PRECIO, PALABRAS_HORARIOS, PALABRAS_DIRECCION, PALABRAS_ENVIO,
+                  PALABRAS_PAGO, PALABRAS_PRODUCTOS, PALABRAS_MENU, PALABRAS_SALUDO, PALABRAS_GRACIAS,
+                  PALABRAS_PRESUPUESTO, PALABRAS_PEDIDO, PALABRAS_CANCELAR):
+        for frase in grupo:
+            voc.update(raiz(w) for w in normalizar(frase).split())
+    return voc
+
+
+def palabras_sin_conocer(t):
+    """Palabras 'de contenido' del mensaje que no son del catálogo ni de las que el bot entiende
+    (ej: 'lavarropas' en 'manguera para lavarropas'). Si hay, el cliente pide algo más específico."""
+    voc = _vocabulario_conocido()
+    extras = []
+    for w in t.split():
+        if len(w) < 4 or any(ch.isdigit() for ch in w):
+            continue
+        r = raiz(w)
+        if w in PALABRAS_VACIAS or w in SIN_VALOR or r in SIN_VALOR or w in voc or r in voc:
+            continue
+        if len(w) > 4 and w.endswith("es") and w[:-2] in voc:
+            continue
+        extras.append(w)
+    return extras
+
+
+def derivar_no_cargado(numero, texto):
+    evento("no_entendido", texto)       # queda en el reporte: son ideas de productos para cargar
+    evento("producto_no_cargado", texto)
+    return derivar(numero, "producto_no_cargado", DERIVACION_NO_CARGADO)
+
+
+# =====================================================================
+# 7d) CIERRE DE CONVERSACIONES QUE QUEDARON SIN RESPUESTA
+# =====================================================================
+def _num_env(nombre, defecto):
+    try:
+        return float(os.environ.get(nombre, defecto))
+    except ValueError:
+        return float(defecto)
+
+
+INACTIVIDAD_AVISO_MIN = _num_env("INACTIVIDAD_AVISO_MIN", "10")   # a los 10 min sin respuesta: "¿seguís ahí?"
+INACTIVIDAD_CIERRE_MIN = _num_env("INACTIVIDAD_CIERRE_MIN", "5")  # 5 min después: se cierra (0 en AVISO = apagado)
+TEXTO_SEGUIS_AHI = ("¿Seguís ahí? 🙂 Si no recibimos respuesta en unos minutos, vamos a cerrar esta conversación.")
+TEXTO_CIERRE = ("Cerramos esta conversación por falta de respuesta 👋 "
+                "Cuando quieras retomarla, escribinos de nuevo. ¡Que tengas un buen día!")
+TEXTO_CIERRE_PEDIDO = " Tu pedido quedó guardado: escribí *PEDIDO* para retomarlo."
+
+
+def _bot_espera_respuesta(numero, c, ultimo):
+    """¿El último mensaje del bot esperaba una contestación del cliente (menú, pregunta, pedido a medias)?"""
+    if espera_vigente(c) or carrito_items(numero):
+        return True
+    txt = ultimo["texto"] or ""
+    return "🔘" in txt or "?" in txt or "👇" in txt or "Lista de" in txt
+
+
+def revisar_inactividad(ahora_ts=None):
+    """Un paso del vigilante: avisa '¿seguís ahí?' y después cierra las conversaciones que el bot dejó esperando.
+    Devuelve (avisos, cierres). Solo toca conversaciones atendidas por el bot (nunca las de un vendedor)."""
+    if INACTIVIDAD_AVISO_MIN <= 0:
+        return 0, 0
+    ahora_ts = ahora_ts or time.time()
+    t_aviso = INACTIVIDAD_AVISO_MIN * 60
+    t_cierre = max(INACTIVIDAD_CIERRE_MIN, 0.5) * 60
+    avisos = cierres = 0
+    with tx() as con:
+        cand = con.execute(
+            "SELECT * FROM conversaciones WHERE humano=0 AND cierre_aviso>=0 AND ultimo_cliente>0 "
+            "AND ultimo>ultimo_cliente AND ultimo>=?", (ahora_ts - t_aviso - 3600 - t_cierre,)).fetchall()
+    for c in cand:
+        numero = c["numero"]
+        try:
+            with tx() as con:
+                ult = con.execute("SELECT quien, texto, ts FROM mensajes WHERE numero=? ORDER BY id DESC LIMIT 1",
+                                  (numero,)).fetchone()
+            if ult is None or ult["quien"] != "bot" or not ventana_abierta(c):
+                continue
+            if c["cierre_aviso"] == 0:
+                if ahora_ts - ult["ts"] < t_aviso or ahora_ts - ult["ts"] > t_aviso + 3600:
+                    continue  # todavía es pronto, o es una charla vieja que no vale la pena reabrir
+                if not _bot_espera_respuesta(numero, c, ult):
+                    continue
+                with tx() as con:  # el UPDATE con condición evita avisar dos veces si hubiera dos procesos
+                    cur = con.execute("UPDATE conversaciones SET cierre_aviso=? WHERE numero=? AND cierre_aviso=0",
+                                      (ahora_ts, numero))
+                    tomado = cur.rowcount == 1
+                if tomado:
+                    decir_menu(numero, TEXTO_SEGUIS_AHI)
+                    evento("aviso_inactividad")
+                    avisos += 1
+            elif ahora_ts - c["cierre_aviso"] >= t_cierre:
+                with tx() as con:
+                    cur = con.execute("UPDATE conversaciones SET cierre_aviso=-1, espera='' WHERE numero=? AND cierre_aviso>0",
+                                      (numero,))
+                    tomado = cur.rowcount == 1
+                if tomado:
+                    decir(numero, TEXTO_CIERRE + (TEXTO_CIERRE_PEDIDO if carrito_items(numero) else ""))
+                    evento("cierre_inactividad")
+                    cierres += 1
+        except Exception:
+            log.exception("Error revisando la inactividad de un chat")
+    return avisos, cierres
+
+
+def _vigilante():
+    while True:
+        time.sleep(30)
+        try:
+            revisar_inactividad()
+        except Exception:
+            log.exception("Falló el vigilante de inactividad")
+
+
+_vigilante_iniciado = False
+
+
+def iniciar_vigilante():
+    global _vigilante_iniciado
+    if _vigilante_iniciado or INACTIVIDAD_AVISO_MIN <= 0:
+        return
+    _vigilante_iniciado = True
+    threading.Thread(target=_vigilante, daemon=True, name="vigilante-inactividad").start()
+
+
 def responder(numero, texto, primer_mensaje):
     t = normalizar(texto)
     c = conv(numero)
@@ -1648,8 +1810,12 @@ def responder(numero, texto, primer_mensaje):
         return
     prods = productos_en(t)
     aclarar = []
+    no_cargado = False
     if not prods:
         parciales = productos_parciales(t)
+        if parciales and palabras_sin_conocer(t):
+            # nombró una parte ("manguera") pero pide algo más específico ("para lavarropas"): no adivinamos
+            no_cargado, parciales = True, []
         if len(parciales) == 1:
             prods = parciales
         elif 2 <= len(parciales) <= 6:
@@ -1708,6 +1874,9 @@ def responder(numero, texto, primer_mensaje):
     if contesto:
         marcar(numero, fallos=0)
         return
+    if no_cargado:
+        marcar(numero, fallos=0)
+        return derivar_no_cargado(numero, texto)
 
     if tiene(t, PALABRAS_PRODUCTOS):
         mostrar_productos(numero)
@@ -1717,6 +1886,9 @@ def responder(numero, texto, primer_mensaje):
             avisar_espera(numero)
         else:
             decir_menu(numero, "¿Con qué te puedo ayudar? 👇" if intro else saludo_texto())
+    elif tiene(t, CONSULTA_PRODUCTO) and palabras_sin_conocer(t):
+        # pregunta por un producto que no tenemos cargado ("tenés manguera para lavarropas?"): lo ve un vendedor
+        return derivar_no_cargado(numero, texto)
     elif primer_mensaje:
         evento("no_entendido", texto)  # lo anotamos, pero primero lo saludamos
         decir_menu(numero, "¿Con qué te puedo ayudar? 👇" if intro else saludo_texto())
@@ -1724,10 +1896,10 @@ def responder(numero, texto, primer_mensaje):
     else:
         evento("no_entendido", texto)
         if esperando_vendedor(c):
-            return  # ya lo va a leer un vendedor: no lo llenamos de "no te entendí"
+            return  # ya lo va a leer un vendedor: no lo llenamos de mensajes
         if sumar_fallo(numero) >= MAX_FALLOS:
             return derivar(numero, "insistencia", DERIVACION_INSISTENCIA)
-        decir_menu(numero, "No te entendí del todo 🙈")
+        decir_menu(numero, "Estas son las opciones disponibles:")  # solo el menú, sin "no entendí"
         return
     marcar(numero, fallos=0)
 
@@ -2569,7 +2741,12 @@ def api_enviar_producto():
     p = next((x for x in catalogo_todo(True) if x["clave"] == clave), None)
     if p is None:
         return jsonify({"ok": False, "error": "No encontré ese producto."}), 404
-    caption = f"*{p['nombre']}*" + (f"\n{p['texto']}" if p.get("texto") else "")
+    extra = str(datos.get("extra", "")).strip()[:300]  # texto o precio que el vendedor pone en la misma foto
+    desc = p.get("texto") or ""
+    cabeza = f"*{p['nombre']}*"
+    if extra:
+        desc = desc[:max(0, 1024 - len(cabeza) - len(extra) - 6)]  # el pie de foto de WhatsApp llega hasta 1024
+    caption = cabeza + (f"\n{desc}" if desc else "") + (f"\n\n{extra}" if extra else "")
     if p.get("foto"):
         ok, wamid, error = enviar_foto(numero, p["origen"], p["foto"], caption)
         if not ok:
@@ -3188,7 +3365,7 @@ a.archivo{display:inline-block;padding:6px 10px;background:var(--verde);color:#f
 .adjuntar{cursor:pointer;font-size:22px;padding:0 6px;display:flex;align-items:center}
 #toast{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);background:#323232;color:#fff;padding:10px 16px;border-radius:8px;max-width:90vw;z-index:20;font-size:14px}
 #toast.malo{background:#b00020}
-#modal,#modalCat,#modalAv,#modalFondo{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+#modal,#modalCat,#modalAv,#modalFondo,#modalFoto{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
 .caja{background:#fff;border-radius:10px;max-width:520px;width:100%;max-height:90vh;overflow-y:auto;padding:18px}
 .caja h2{margin:0 0 6px}
 .caja h3{margin:16px 0 4px;font-size:15px}
@@ -3220,6 +3397,10 @@ button.mini{padding:4px 10px;font-size:13px}
 #etqFila .chip button{background:none;border:0;color:#075e54;padding:0 0 0 4px;cursor:pointer;font-size:12px}
 #etqNueva{padding:3px 8px;border:1px solid #ccc;border-radius:10px;font:inherit;font-size:12px;width:130px}
 .cuentas{background:#f0f2f5;border-radius:8px;padding:8px 10px;font-size:14px;margin:8px 0}
+.prevfoto{max-width:100%;max-height:260px;display:block;margin:8px auto;border-radius:8px}
+.prevarch{background:#f0f2f5;border-radius:8px;padding:14px;margin:8px 0;text-align:center}
+#fotoTexto{width:100%;box-sizing:border-box;height:90px;padding:8px;border:1px solid #ccc;border-radius:8px;font:inherit;resize:vertical}
+#prodExtra{margin-bottom:6px}
 .btnarchivo{padding:8px 14px;border-radius:8px;background:#667781;color:#fff;cursor:pointer;display:inline-block}
 .fondos{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
 .fondo-op{width:64px;height:64px;border-radius:10px;border:2px solid #ccc;cursor:pointer;padding:0;background-size:cover}
@@ -3270,6 +3451,7 @@ button.mini{padding:4px 10px;font-size:13px}
    <div id="avisoVentana" class="oculto">⏳ Pasaron más de 24 hs desde el último mensaje del cliente: WhatsApp no deja escribirle primero. Esperá a que él escriba.</div>
    <div id="msgs"></div>
    <div id="selProd" class="oculto">
+    <input type="text" id="prodExtra" maxlength="300" placeholder="✏️ Texto o precio que sale junto con la foto (opcional)" autocomplete="off">
     <input type="search" id="prodBuscar" placeholder="🔎 Buscar producto para mandar..." autocomplete="off">
     <div id="prodLista"></div>
    </div>
@@ -3315,6 +3497,13 @@ button.mini{padding:4px 10px;font-size:13px}
   <button id="catGuardar">Guardar producto</button>
  </div>
  <p><button class="sec" id="cerrarCat">Cerrar</button></p>
+</div></div>
+<div id="modalFoto" class="oculto"><div class="caja">
+ <h2>📎 Enviar al cliente</h2>
+ <div id="fotoVista"></div>
+ <label for="fotoTexto">Texto que sale junto con el archivo (ej: el precio)</label>
+ <textarea id="fotoTexto" maxlength="1000"></textarea>
+ <div class="acciones"><button id="fotoEnviar">Enviar</button><button class="sec" id="fotoCancelar">Cancelar</button></div>
 </div></div>
 <div id="modalAv" class="oculto"><div class="caja">
  <h2>📣 Avisar a clientes</h2>
@@ -3677,20 +3866,48 @@ function reducirImagen(file) {
     img.src = url;
   });
 }
-async function enviarArchivo() {
+let archivoPendiente = null, urlVista = "";
+function cerrarVistaArchivo() {
+  $("modalFoto").classList.add("oculto");
+  if (urlVista) { URL.revokeObjectURL(urlVista); urlVista = ""; }
+  archivoPendiente = null;
+}
+function prepararArchivo() {
   const inp = $("inputArchivo");
   if (!inp.files.length || !actual || enviando) return;
-  const f = inp.files[0];
+  archivoPendiente = inp.files[0];
   inp.value = "";
+  const caja = $("fotoVista"); vaciar(caja);
+  if (urlVista) URL.revokeObjectURL(urlVista);
+  urlVista = "";
+  if (archivoPendiente.type.startsWith("image/")) {
+    urlVista = URL.createObjectURL(archivoPendiente);
+    const im = el("img", "prevfoto"); im.src = urlVista; im.alt = "";
+    caja.appendChild(im);
+  } else {
+    caja.appendChild(el("div", "prevarch", "📄 " + (archivoPendiente.name || "archivo")));
+  }
+  $("fotoTexto").value = $("texto").value.trim();
+  $("modalFoto").classList.remove("oculto");
+  $("fotoTexto").focus();
+}
+$("fotoCancelar").addEventListener("click", cerrarVistaArchivo);
+$("fotoEnviar").addEventListener("click", () => { enviarArchivo().catch(() => {}); });
+async function enviarArchivo() {
+  const f = archivoPendiente;
+  if (!f || !actual || enviando) return;
+  const caption = $("fotoTexto").value.trim();
+  const usaCuadro = caption && caption === $("texto").value.trim();
+  cerrarVistaArchivo();
   enviando = true; actualizarControles();
   try {
     const blob = await reducirImagen(f);
     const fd = new FormData();
     fd.append("numero", actual);
-    fd.append("texto", $("texto").value.trim());
+    fd.append("texto", caption);
     fd.append("archivo", blob, f.type.startsWith("image/") ? "foto.jpg" : (f.name || "archivo.pdf"));
     const r = await api("/api/enviar_archivo", { method: "POST", body: fd });
-    if (r.ok && r.data && r.data.ok) { $("texto").value = ""; }
+    if (r.ok && r.data && r.data.ok) { if (usaCuadro) $("texto").value = ""; }
     else { toast("No se pudo enviar el archivo: " + ((r.data && r.data.error) || "error desconocido"), true); }
   } catch (e) { if (e.message !== "sin sesión") toast("Error de conexión al enviar el archivo.", true); }
   enviando = false; actualizarControles();
@@ -3714,7 +3931,7 @@ async function devolver() {
   cargarChat(false).catch(() => {}); cargarLista().catch(() => {});
 }
 $("enviar").addEventListener("click", enviar);
-$("inputArchivo").addEventListener("change", enviarArchivo);
+$("inputArchivo").addEventListener("change", prepararArchivo);
 $("guardarNombre").addEventListener("click", guardarNombre);
 $("inputNombre").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); guardarNombre(); } });
 $("devolver").addEventListener("click", devolver);
@@ -3744,8 +3961,8 @@ function pintarProdSel() {
       if (!p.activo && !confirm(p.nombre + " está pausado (no lo tenemos). ¿Mandarlo igual?")) return;
       enviando = true; actualizarControles(); b.disabled = true;
       try {
-        const r = await api("/api/enviar_producto", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ numero: actual, clave: p.clave }) });
-        if (r.ok && r.data && r.data.ok) toast("Enviado: " + p.nombre);
+        const r = await api("/api/enviar_producto", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ numero: actual, clave: p.clave, extra: $("prodExtra").value.trim() }) });
+        if (r.ok && r.data && r.data.ok) { toast("Enviado: " + p.nombre); $("prodExtra").value = ""; }
         else toast("No se pudo enviar: " + ((r.data && r.data.error) || "error"), true);
       } catch (e) { if (e.message !== "sin sesión") toast("Error de conexión.", true); }
       enviando = false; actualizarControles(); b.disabled = false;
@@ -4266,6 +4483,8 @@ def panel():
     )
     return resp
 
+
+iniciar_vigilante()
 
 if __name__ == "__main__":
     # Solo para probar en tu compu. En Render se usa gunicorn.
