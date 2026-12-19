@@ -1,5 +1,5 @@
 """
-Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 17: cierre por inactividad, menú sin 'no entendí', texto en la foto, reconocimiento menos rígido)
+Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 18: botones Sí/No, textos más cortos, saludo + consulta en el mismo mensaje, descripciones de producto)
 
 VARIABLES DE ENTORNO (en Render: Environment)
   WHATSAPP_TOKEN   token permanente de Meta                          (obligatoria)
@@ -103,24 +103,18 @@ RESPUESTAS_RAPIDAS = [
 # Si el cliente manda una foto, audio, documento o ubicación, ¿se deriva a un vendedor?
 DERIVAR_ARCHIVOS = True
 
-SALUDO = (
-    "¡Hola! 👋 Bienvenido a *{nombre}*. Es un gusto saludarte.\n"
-    "Soy el asistente virtual (un bot) y estoy acá para ayudarte rápido."
-)
+SALUDO = "¡Hola! 👋 Soy el asistente virtual de *{nombre}*. ¿En qué te puedo ayudar?"
 MENU_ESCRITO = (
     "Escribí lo que necesites:\n"
     "• *HORARIOS* para ver cuándo abrimos\n"
     "• *PRODUCTOS* para ver info y fotos\n"
     "• *VENDEDOR* para hablar con una persona del equipo"
 )
-DERIVACION = "🔔 Te acabo de derivar con un vendedor. En un momento te responderá por acá."
-DERIVACION_PRECIOS = (
-    "Los precios y presupuestos te los pasa una persona del equipo, así son siempre los valores "
-    "actualizados.\n🔔 Ya te derivé con un vendedor."
-)
-DERIVACION_ARCHIVO = "Recibí lo que me mandaste 📎. Se lo paso a un vendedor para que lo revise. 🔔"
-DERIVACION_SIN_DATO = "Eso te lo confirma un vendedor. 🔔 Ya lo avisé y te responde por acá."
-DERIVACION_INSISTENCIA = "Creo que te va a ayudar mejor una persona. 🔔 Te derivé con un vendedor."
+DERIVACION = "🔔 Listo, ya avisé a un vendedor. Te responde por acá."
+DERIVACION_PRECIOS = "Los precios te los pasa un vendedor, así son siempre los actuales. 🔔 Ya lo avisé."
+DERIVACION_ARCHIVO = "Recibido 📎 Se lo paso a un vendedor. 🔔"
+DERIVACION_SIN_DATO = "Eso te lo confirma un vendedor. 🔔 Ya lo avisé."
+DERIVACION_INSISTENCIA = "Mejor te ayuda una persona. 🔔 Ya avisé a un vendedor."
 AVISO_FUERA_DE_HORARIO = "🌙 Ahora estamos fuera de horario: te responden apenas abramos."
 MAX_FALLOS = 2  # después de tantos "no te entendí" seguidos se deriva a un vendedor
 
@@ -1507,8 +1501,7 @@ def manejar_accion(numero, bid):
             decir(numero, "Ese producto ya no está disponible.")
             return mostrar_productos(numero) or True
         poner_espera(numero, "cant:" + p["clave"])
-        decir(numero, f"¿Cuánto querés de *{p['nombre']}*? Escribí la cantidad (ej: 2 bolsas, 10 unidades).\n"
-                      "Para cancelar escribí *CANCELAR*.")
+        decir(numero, f"¿Cuánto querés de *{p['nombre']}*? (ej: 2 bolsas, 10 unidades)")
     elif bid.startswith("cat:"):
         mostrar_productos(numero, 0, bid[4:])
     elif bid == "cats":
@@ -1521,8 +1514,7 @@ def manejar_accion(numero, bid):
             mostrar_productos(numero)
     elif bid == "otro":
         poner_espera(numero, "libre")
-        decir(numero, "✍️ Escribime qué producto necesitás y la cantidad (ej: 10 metros de cable).\n"
-                      "Para cancelar escribí *CANCELAR*.")
+        decir(numero, "✍️ Escribime qué necesitás y la cantidad (ej: 10 metros de cable).")
     elif bid == "carrito":
         mostrar_carrito(numero)
     elif bid == "vaciar":
@@ -1530,6 +1522,19 @@ def manejar_accion(numero, bid):
         decir_botones(numero, "🗑 Listo, vaciaste tu pedido.", BTN_MENU, "Escribí *PRODUCTOS* si querés empezar de nuevo.")
     elif bid == "pedir":
         pedir_presupuesto(numero)
+    elif bid == "consulta_si":
+        marcar(numero, espera="")
+        derivar(numero, "consulta", DERIVACION_NO_CARGADO)
+    elif bid == "consulta_no":
+        marcar(numero, espera="")
+        decir_menu(numero, "Perfecto 👍")
+    elif bid == "sigo":
+        marcar(numero, cierre_aviso=0)
+        decir_menu(numero, "¡Perfecto! ¿En qué te ayudo?")
+    elif bid == "nosigo":
+        marcar(numero, cierre_aviso=-1, espera="")
+        decir(numero, TEXTO_NO_SIGO + (TEXTO_CIERRE_PEDIDO if carrito_items(numero) else ""))
+        evento("cierre_cliente")
     else:
         return False
     return True
@@ -1539,6 +1544,18 @@ def manejar_espera(numero, texto, espera):
     """El cliente estaba por decirnos una cantidad (o un producto que no está en el catálogo).
     Devuelve True si este mensaje era esa respuesta; False si hay que atenderlo normalmente."""
     t = normalizar(texto)
+    if espera == "consulta":  # le ofrecimos que un vendedor confirme algo: puede contestar escribiendo
+        palabras = t.split()
+        if palabras and len(palabras) <= 4 and palabras[0] in AFIRMA and "no" not in palabras:
+            marcar(numero, espera="")
+            derivar(numero, "consulta", DERIVACION_NO_CARGADO)
+            return True
+        if palabras and len(palabras) <= 4 and palabras[0] == "no":
+            marcar(numero, espera="")
+            decir_menu(numero, "Perfecto 👍")
+            return True
+        marcar(numero, espera="")  # escribió otra cosa: se atiende como cualquier mensaje
+        return False
     if es_cierre(texto):  # "ok gracias": no es un producto ni una cantidad; se cierra en silencio
         marcar(numero, espera="", fallos=0)
         evento("cierre")
@@ -1564,6 +1581,11 @@ def manejar_espera(numero, texto, espera):
         if es_solo_saludo(t) or corto_de_consulta or (("?" in texto or "¿" in texto) and not tiene_cantidad(t)):
             marcar(numero, espera="")  # es una consulta o un saludo, no un producto
             return False
+        if not tiene_cantidad(t) and (len(t.split()) >= 6 or tiene(t, MARCAS_DUDA)):
+            # describe lo que busca ("cola para madera, no recuerdo el nombre..."): no es un ítem de pedido, lo ve un vendedor
+            marcar(numero, espera="")
+            derivar_no_cargado(numero, texto)
+            return True
         items = partir_items(texto)
         if not items:
             if texto.strip().endswith(":") or (tiene(t, PALABRAS_PRESUPUESTO) and termina_incompleto(texto)):
@@ -1602,8 +1624,7 @@ _aviso_espera = {}  # numero -> hora del último "Ya avisamos"
 
 def avisar_espera(numero):
     _aviso_espera[numero] = time.time()
-    decir_botones(numero, "🔔 Ya avisamos a un vendedor: te responde en un momento por acá. "
-                          "Mientras tanto, si querés, mirá horarios o productos 👇",
+    decir_botones(numero, "🔔 Ya avisé a un vendedor, te responde por acá. Mientras, podés ver 👇",
                   [("horarios", "🕒 Horarios"), ("productos", "🧱 Productos")],
                   "Mientras esperás podés escribir *HORARIOS* o *PRODUCTOS*.")
 
@@ -1639,7 +1660,8 @@ ese esa eso esos esas aquel otro otra otros otras algo nada todo toda todos toda
 marca modelo medida medidas grande grandes chico chica chicos chicas mediano mediana comprar compro llevar llevo
 estoy estamos estan sera serian seria tanto tanta unos unas entre desde hasta sobre pero aunque solo solamente
 cada mas menos muy todavia siempre nunca alguien nadie producto productos articulo articulos material materiales
-casa obra trabajo local negocio cliente
+casa obra trabajo local negocio cliente duda dudas tema ayuda info informacion atencion recuerdo nombre acuerdo
+recomienden recomiendan recomendas recomendar sirve
 blanco blanca negro negra gris rojo roja azul verde amarillo marron naranja celeste rosa violeta dorado plateado
 metro metros mts centimetro centimetros milimetro milimetros litro litros kilo kilos kilogramos gramos pulgada pulgadas
 bolsa bolsas caja cajas rollo rollos unidad unidades pieza piezas par pares juego juegos
@@ -1651,8 +1673,14 @@ for _w in _SIN_VALOR_CRUDO.split():
 CONSULTA_PRODUCTO = ("tenes", "tienen", "tiene", "tendran", "tendras", "venden", "vende", "hay", "busco", "buscando",
                      "necesito", "necesitaba", "quiero", "queria", "quisiera", "consulta", "consulto", "stock",
                      "disponible", "trabajan con", "manejan")
-DERIVACION_NO_CARGADO = ("Ese producto puntual no lo tengo cargado en mi catálogo todavía 🔎 "
-                         "Se lo paso a un vendedor para que te confirme si lo tenemos. 🔔 Te responde por acá.")
+DERIVACION_NO_CARGADO = "Listo 👍 Un vendedor te lo confirma por acá. 🔔"
+TEXTO_OFRECER_CONSULTA = "No estoy seguro de tener eso 🤔 ¿Querés que un vendedor te lo confirme?"
+BTN_CONSULTA = [("consulta_si", "✅ Sí, consultar"), ("consulta_no", "❌ No, gracias")]
+BTN_SEGUIS = [("sigo", "✅ Sí, sigo"), ("nosigo", "❌ No, gracias")]
+AFIRMA = {"si", "sii", "siii", "sip", "dale", "ok", "okey", "oka", "bueno", "claro", "obvio", "listo", "porfa", "por"}
+MARCAS_DUDA = ("no recuerdo", "no me acuerdo", "no se el nombre", "no se como se llama", "como se llama", "no se cual",
+               "parecido", "algo para", "algo que", "para que sirve", "que me recomiendan", "que me recomendas",
+               "me recomiendan", "me recomendas", "no se que")
 
 
 def _vocabulario_conocido():
@@ -1686,9 +1714,13 @@ def palabras_sin_conocer(t):
 
 
 def derivar_no_cargado(numero, texto):
+    """El cliente pidió algo que no tenemos cargado: le preguntamos con botones Sí/No si quiere que lo vea un vendedor."""
     evento("no_entendido", texto)       # queda en el reporte: son ideas de productos para cargar
     evento("producto_no_cargado", texto)
-    return derivar(numero, "producto_no_cargado", DERIVACION_NO_CARGADO)
+    if esperando_vendedor(conv(numero)):
+        return avisar_espera(numero)    # ya hay un vendedor avisado: él lo va a leer
+    poner_espera(numero, "consulta")
+    return decir_botones(numero, TEXTO_OFRECER_CONSULTA, BTN_CONSULTA, "Respondé SI y te paso con un vendedor.")
 
 
 # =====================================================================
@@ -1703,9 +1735,9 @@ def _num_env(nombre, defecto):
 
 INACTIVIDAD_AVISO_MIN = _num_env("INACTIVIDAD_AVISO_MIN", "10")   # a los 10 min sin respuesta: "¿seguís ahí?"
 INACTIVIDAD_CIERRE_MIN = _num_env("INACTIVIDAD_CIERRE_MIN", "5")  # 5 min después: se cierra (0 en AVISO = apagado)
-TEXTO_SEGUIS_AHI = ("¿Seguís ahí? 🙂 Si no recibimos respuesta en unos minutos, vamos a cerrar esta conversación.")
-TEXTO_CIERRE = ("Cerramos esta conversación por falta de respuesta 👋 "
-                "Cuando quieras retomarla, escribinos de nuevo. ¡Que tengas un buen día!")
+TEXTO_SEGUIS_AHI = "¿Seguís ahí? 🙂 Si no respondés, cerramos la conversación."
+TEXTO_CIERRE = "Cerramos la conversación por falta de respuesta 👋 Escribinos cuando quieras."
+TEXTO_NO_SIGO = "¡Gracias por escribirnos! 👋 Cuando quieras, acá estamos."
 TEXTO_CIERRE_PEDIDO = " Tu pedido quedó guardado: escribí *PEDIDO* para retomarlo."
 
 
@@ -1748,7 +1780,7 @@ def revisar_inactividad(ahora_ts=None):
                                       (ahora_ts, numero))
                     tomado = cur.rowcount == 1
                 if tomado:
-                    decir_menu(numero, TEXTO_SEGUIS_AHI)
+                    decir_botones(numero, TEXTO_SEGUIS_AHI, BTN_SEGUIS, "Respondé SI para seguir.")
                     evento("aviso_inactividad")
                     avisos += 1
             elif ahora_ts - c["cierre_aviso"] >= t_cierre:
@@ -1799,7 +1831,7 @@ def responder(numero, texto, primer_mensaje):
     if primer_mensaje and not es_solo_saludo(t) and not tiene(t, PALABRAS_MENU):
         # el cliente fue directo al grano sin saludar: nos presentamos igual (somos un bot) y seguimos
         decir(numero, f"¡Hola! 👋 Soy el asistente virtual (un bot 🤖) de {ajustes()['nombre']}. "
-                      "Te ayudo con lo que necesites y, si hace falta, te paso con un vendedor.")
+                      "Te ayudo y, si hace falta, te paso con un vendedor.")
         intro = True
     items_lista = partir_items(texto)
     if es_lista_pedido(items_lista) and not tiene(t, PALABRAS_VENDEDOR):
@@ -1869,7 +1901,7 @@ def responder(numero, texto, primer_mensaje):
         contesto = True
     if aclarar:
         lista = "\n".join(f"• {p['nombre']}" for p in aclarar)
-        decir(numero, f"Tenemos varias opciones 🧰\n{lista}\n\nEscribime el nombre completo y te paso la foto.")
+        decir(numero, f"Tenemos estas opciones 🧰\n{lista}\n\nEscribime el nombre y te paso la foto.")
         contesto = True
     if contesto:
         marcar(numero, fallos=0)
@@ -1880,7 +1912,7 @@ def responder(numero, texto, primer_mensaje):
 
     if tiene(t, PALABRAS_PRODUCTOS):
         mostrar_productos(numero)
-    elif tiene(t, PALABRAS_MENU) or tiene(t, PALABRAS_SALUDO):
+    elif (tiene(t, PALABRAS_MENU) or tiene(t, PALABRAS_SALUDO)) and (es_solo_saludo(t) or not palabras_sin_conocer(t)):
         evento("saludo")
         if esperando_vendedor(c):
             avisar_espera(numero)
@@ -1888,6 +1920,9 @@ def responder(numero, texto, primer_mensaje):
             decir_menu(numero, "¿Con qué te puedo ayudar? 👇" if intro else saludo_texto())
     elif tiene(t, CONSULTA_PRODUCTO) and palabras_sin_conocer(t):
         # pregunta por un producto que no tenemos cargado ("tenés manguera para lavarropas?"): lo ve un vendedor
+        return derivar_no_cargado(numero, texto)
+    elif palabras_sin_conocer(t):
+        # palabra o producto que no conocemos (una marca, "fortex", "cola amarilla"...): ofrecemos que lo vea un vendedor
         return derivar_no_cargado(numero, texto)
     elif primer_mensaje:
         evento("no_entendido", texto)  # lo anotamos, pero primero lo saludamos
@@ -2163,7 +2198,7 @@ def procesar_mensaje(msg, perfil=""):
             bid = resp.get("id", "")
             if bid in BOTONES:
                 entrada = BOTONES[bid]
-            elif bid.split(":")[0] in ("prod", "add", "pag", "cat") or bid in ("otro", "carrito", "vaciar", "pedir", "cats"):
+            elif bid.split(":")[0] in ("prod", "add", "pag", "cat") or bid in ("otro", "carrito", "vaciar", "pedir", "cats", "consulta_si", "consulta_no", "sigo", "nosigo"):
                 accion = bid
                 entrada = texto
             else:
