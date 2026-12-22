@@ -1,5 +1,5 @@
 """
-Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 19: página web pública con carrito que manda el pedido por WhatsApp, editable desde el panel)
+Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 20: aviso de vendedores ocupados, vuelta automática al bot, sin etiquetas ni avisos, botones en el producto del vendedor, fotos grandes en la web)
 
 VARIABLES DE ENTORNO (en Render: Environment)
   WHATSAPP_TOKEN   token permanente de Meta                          (obligatoria)
@@ -393,6 +393,7 @@ def iniciar_db():
         _agregar_columna(con, "conversaciones", "espera", "TEXT NOT NULL DEFAULT ''")
         _agregar_columna(con, "conversaciones", "etiquetas", "TEXT NOT NULL DEFAULT ''")  # "Arcilla|Cemento"
         _agregar_columna(con, "conversaciones", "no_avisos", "INTEGER NOT NULL DEFAULT 0")  # 1 = pidió no recibir avisos
+        _agregar_columna(con, "conversaciones", "ocupados_ts", "DOUBLE PRECISION NOT NULL DEFAULT 0")  # hora del último "vendedores ocupados"
         _agregar_columna(con, "conversaciones", "cierre_aviso", "DOUBLE PRECISION NOT NULL DEFAULT 0")  # hora del "¿seguís ahí?" (-1 = ya cerrada)
         con.execute("DELETE FROM vistos WHERE ts < ?", (time.time() - 3 * 86400,))
         con.execute("DELETE FROM carrito WHERE ts < ?", (time.time() - 7 * 86400,))
@@ -1148,6 +1149,11 @@ def botones_producto(p):
     return [("add:" + p["clave"], "➕ Agregar al pedido"), ("productos", "🧱 Ver productos"), ("vendedor", "👤 Vendedor")]
 
 
+def botones_producto_vendedor(p):
+    """Botones del producto que manda un vendedor desde el panel: el cliente avisa que lo quiere o que tiene una duda."""
+    return [("pq:" + p["clave"], "✅ Lo quiero"), ("pqduda", "💬 Tengo una duda")]
+
+
 def enviar_fotos_extra(numero, p):
     """Las otras fotos del producto (si el vendedor cargó más de una), una detrás de otra."""
     for f in (p.get("extras") or [])[:MAX_FOTOS_PRODUCTO - 1]:
@@ -1505,8 +1511,10 @@ def manejar_accion(numero, bid):
             return mostrar_productos(numero) or True
         evento("producto", p["clave"])
         enviar_producto(numero, p)
-    elif bid.startswith("add:"):
-        p = buscar_producto(bid[4:])
+    elif bid == "pqduda":  # botón del producto que mandó un vendedor (si el chat volvió al bot)
+        derivar(numero, "consulta_producto", DERIVACION)
+    elif bid.startswith("add:") or bid.startswith("pq:"):
+        p = buscar_producto(bid.split(":", 1)[1])
         if p is None:
             decir(numero, "Ese producto ya no está disponible.")
             return mostrar_productos(numero) or True
@@ -1743,6 +1751,12 @@ def _num_env(nombre, defecto):
         return float(defecto)
 
 
+ESPERA_OCUPADOS_MIN = _num_env("ESPERA_OCUPADOS_MIN", "8")    # sin respuesta del vendedor a los 8 min: aviso al cliente (0 = apagado)
+REAVISO_OCUPADOS_MIN = _num_env("REAVISO_OCUPADOS_MIN", "30")  # y no se repite antes de 30 min
+VOLVER_BOT_HORAS = _num_env("VOLVER_BOT_HORAS", "3")           # el vendedor ya contestó y pasaron 3 hs: vuelve al bot (0 = apagado)
+VOLVER_BOT_SIN_RESPUESTA_HORAS = _num_env("VOLVER_BOT_SIN_RESPUESTA_HORAS", "6")  # el cliente sigue sin respuesta a las 6 hs: vuelve al bot
+TEXTO_OCUPADOS = "Nuestros vendedores están ocupados atendiendo a otros clientes 🙏 En breve te responden por acá."
+TEXTO_DEMORA = "Disculpá la demora 🙏 Mientras tanto te sigo ayudando yo."
 INACTIVIDAD_AVISO_MIN = _num_env("INACTIVIDAD_AVISO_MIN", "10")   # a los 10 min sin respuesta: "¿seguís ahí?"
 INACTIVIDAD_CIERRE_MIN = _num_env("INACTIVIDAD_CIERRE_MIN", "5")  # 5 min después: se cierra (0 en AVISO = apagado)
 TEXTO_SEGUIS_AHI = "¿Seguís ahí? 🙂 Si no respondés, cerramos la conversación."
@@ -1807,6 +1821,61 @@ def revisar_inactividad(ahora_ts=None):
     return avisos, cierres
 
 
+def _devolver_al_bot(numero, ultimo_visto):
+    """Pasa el chat de vuelta al bot solo si nadie lo tocó mientras tanto. True si lo devolvió."""
+    with tx() as con:
+        cur = con.execute("UPDATE conversaciones SET humano=0, pide_vendedor=0, fallos=0, atiende='' "
+                          "WHERE numero=? AND humano=1 AND ultimo=?", (numero, ultimo_visto))
+        return cur.rowcount == 1
+
+
+def revisar_atencion(ahora_ts=None):
+    """Un paso del vigilante sobre los chats que están con un vendedor:
+    1) si el cliente escribió y nadie le contestó, el bot le avisa que los vendedores están ocupados;
+    2) si el chat quedó abandonado (el vendedor ya contestó, o el cliente sigue sin respuesta por horas), vuelve al bot.
+    Devuelve (avisos, vueltas)."""
+    ahora_ts = ahora_ts or time.time()
+    avisos = vueltas = 0
+    with tx() as con:
+        cand = con.execute("SELECT * FROM conversaciones WHERE humano=1 AND ultimo_cliente>0").fetchall()
+    for c in cand:
+        numero = c["numero"]
+        try:
+            with tx() as con:
+                fila = con.execute("SELECT MAX(ts) AS t FROM mensajes WHERE numero=? AND quien='vendedor'", (numero,)).fetchone()
+            ult_vendedor = (fila["t"] or 0) if fila else 0
+            sin_respuesta = c["ultimo_cliente"] > ult_vendedor
+            if sin_respuesta:
+                espera = ahora_ts - c["ultimo_cliente"]
+                if (ESPERA_OCUPADOS_MIN > 0 and espera >= ESPERA_OCUPADOS_MIN * 60 and ventana_abierta(c)
+                        and c["ocupados_ts"] < c["ultimo_cliente"]
+                        and ahora_ts - c["ocupados_ts"] >= REAVISO_OCUPADOS_MIN * 60):
+                    with tx() as con:  # el UPDATE con condición evita avisar dos veces
+                        cur = con.execute("UPDATE conversaciones SET ocupados_ts=? WHERE numero=? AND ocupados_ts=?",
+                                          (ahora_ts, numero, c["ocupados_ts"]))
+                        tomado = cur.rowcount == 1
+                    if tomado:
+                        decir(numero, TEXTO_OCUPADOS if abierto_ahora() else ajustes()["fuera_horario"])
+                        evento("aviso_ocupados")
+                        avisos += 1
+                if VOLVER_BOT_SIN_RESPUESTA_HORAS > 0 and espera >= VOLVER_BOT_SIN_RESPUESTA_HORAS * 3600:
+                    if not ventana_abierta(c):  # ya no se le puede escribir: queda libre para cuando escriba
+                        if _devolver_al_bot(numero, c["ultimo"]):
+                            evento("vuelta_al_bot", "sin_respuesta")
+                            vueltas += 1
+                    elif abierto_ahora() and _devolver_al_bot(numero, c["ultimo"]):
+                        decir_menu(numero, TEXTO_DEMORA)
+                        evento("vuelta_al_bot", "sin_respuesta")
+                        vueltas += 1
+            elif VOLVER_BOT_HORAS > 0 and ahora_ts - c["ultimo"] >= VOLVER_BOT_HORAS * 3600:
+                if _devolver_al_bot(numero, c["ultimo"]):
+                    evento("vuelta_al_bot", "olvidado")
+                    vueltas += 1
+        except Exception:
+            log.exception("Error revisando la atención de un chat")
+    return avisos, vueltas
+
+
 def _vigilante():
     while True:
         time.sleep(30)
@@ -1814,6 +1883,10 @@ def _vigilante():
             revisar_inactividad()
         except Exception:
             log.exception("Falló el vigilante de inactividad")
+        try:
+            revisar_atencion()
+        except Exception:
+            log.exception("Falló el vigilante de atención")
 
 
 _vigilante_iniciado = False
@@ -1821,7 +1894,8 @@ _vigilante_iniciado = False
 
 def iniciar_vigilante():
     global _vigilante_iniciado
-    if _vigilante_iniciado or INACTIVIDAD_AVISO_MIN <= 0:
+    if _vigilante_iniciado or (INACTIVIDAD_AVISO_MIN <= 0 and ESPERA_OCUPADOS_MIN <= 0 and VOLVER_BOT_HORAS <= 0
+                               and VOLVER_BOT_SIN_RESPUESTA_HORAS <= 0):
         return
     _vigilante_iniciado = True
     threading.Thread(target=_vigilante, daemon=True, name="vigilante-inactividad").start()
@@ -2057,133 +2131,6 @@ def bajar_media(media_id, nombre_original=""):
         return ""
 
 
-# =====================================================================
-# 7b) ETIQUETAS DE CLIENTES Y AVISOS
-# =====================================================================
-MAX_ETIQUETAS = 10
-FRASES_BAJA = {"baja", "stop", "no mas avisos", "no quiero mas avisos", "no quiero recibir avisos",
-               "no quiero avisos", "dar de baja", "darme de baja", "no me avisen mas"}
-TEXTO_BAJA = "Listo 👍 No te mandamos más avisos. Si querés algo, escribinos cuando quieras."
-PIE_AVISO = "\n\n(Para no recibir más avisos, respondé BAJA)"
-AVISO_MAX = int(os.environ.get("AVISO_MAX", "200"))        # tope de clientes por aviso (cuida la cuenta de WhatsApp)
-AVISO_PAUSA = float(os.environ.get("AVISO_PAUSA", "0.6"))  # segundos entre un mensaje y otro
-
-
-def limpiar_etiqueta(t):
-    return " ".join(str(t or "").replace("|", " ").replace(",", " ").split())[:24]
-
-
-def etiquetas_de(c):
-    return [x for x in (c["etiquetas"] or "").split("|") if x]
-
-
-def tiene_etiqueta(c, etiqueta):
-    n = normalizar(etiqueta)
-    return any(normalizar(x) == n for x in etiquetas_de(c))
-
-
-def poner_etiqueta(numero, etiqueta):
-    etiqueta = limpiar_etiqueta(etiqueta)
-    if not etiqueta:
-        return False
-    c = conv(numero)
-    if c is None:
-        return False
-    lista = etiquetas_de(c)
-    if any(normalizar(x) == normalizar(etiqueta) for x in lista) or len(lista) >= MAX_ETIQUETAS:
-        return False
-    lista.append(etiqueta)
-    marcar(numero, etiquetas="|".join(lista))
-    return True
-
-
-def quitar_etiqueta(numero, etiqueta):
-    c = conv(numero)
-    if c is None:
-        return False
-    n = normalizar(etiqueta)
-    lista = [x for x in etiquetas_de(c) if normalizar(x) != n]
-    marcar(numero, etiquetas="|".join(lista))
-    return True
-
-
-def productos_nombrados(texto):
-    """Productos (activos o pausados) que el cliente nombró, completos o a medias ('arcilla' para 'Arcilla expandida')."""
-    t = normalizar(texto)
-    if not t:
-        return []
-    hallados = {p["clave"]: p for p in productos_en(t) + productos_en(t, pausados=True)}
-    if hallados:
-        return list(hallados.values())  # nombró uno completo: no sumamos los parecidos
-    f = formas(t)
-    for p in catalogo_todo():
-        claves = {w for term in p["terms"] for w in palabras_clave(term) if len(w) >= 4}
-        if claves & f:
-            hallados.setdefault(p["clave"], p)
-    return list(hallados.values())
-
-
-def auto_etiquetar(numero, texto):
-    """Si el cliente nombra un producto del catálogo, queda anotado como interesado en ese producto."""
-    try:
-        for p in productos_nombrados(texto)[:3]:
-            poner_etiqueta(numero, p["nombre"])
-    except Exception:
-        log.exception("No se pudo etiquetar")
-
-
-def clientes_con_etiqueta(etiqueta):
-    """Clasifica a los clientes con esa etiqueta: reciben ahora / fuera de las 24 hs / dados de baja."""
-    with tx() as con:
-        filas = con.execute("SELECT * FROM conversaciones").fetchall()
-    ok, fuera, baja = [], [], []
-    for c in filas:
-        if not tiene_etiqueta(c, etiqueta):
-            continue
-        if c["no_avisos"]:
-            baja.append(c["numero"])
-        elif ventana_abierta(c):
-            ok.append(c["numero"])
-        else:
-            fuera.append(c["numero"])
-    return ok, fuera, baja
-
-
-_aviso = {"corriendo": False, "total": 0, "enviados": 0, "fallidos": 0, "etiqueta": "", "hilo": None}
-_aviso_lock = threading.Lock()
-
-
-def _enviar_aviso(numeros, texto, prod, autor):
-    caption = (texto + PIE_AVISO)[:1024]
-    try:
-        for i, numero in enumerate(numeros):
-            c = conv(numero)
-            if c is None or c["no_avisos"] or not ventana_abierta(c):
-                _aviso["fallidos"] += 1
-                continue
-            try:
-                if prod and prod.get("foto"):
-                    ok, wamid, error = enviar_foto(numero, prod["origen"], prod["foto"], caption)
-                    tipo, arch = "image", f"{prod['origen']}/{prod['foto']}"
-                else:
-                    ok, wamid, error = enviar_texto(numero, caption)
-                    tipo, arch = "text", ""
-                if ok:
-                    registrar(numero, "vendedor", tipo, caption, archivo=arch, wamid=wamid, estado="sent", autor="📣 Aviso · " + autor)
-                    _aviso["enviados"] += 1
-                else:
-                    log.warning("Aviso a %s no salió: %s", numero[-4:], error)
-                    _aviso["fallidos"] += 1
-            except Exception:
-                log.exception("Error mandando un aviso")
-                _aviso["fallidos"] += 1
-            if AVISO_PAUSA > 0 and i < len(numeros) - 1:
-                time.sleep(AVISO_PAUSA)
-    finally:
-        _aviso["corriendo"] = False
-        evento("aviso_enviado", f"{_aviso['etiqueta']}: {_aviso['enviados']} ok, {_aviso['fallidos']} fallidos")
-
-
 def procesar_mensaje(msg, perfil=""):
     numero = str(msg.get("from", ""))
     wamid = msg.get("id", "")
@@ -2208,7 +2155,7 @@ def procesar_mensaje(msg, perfil=""):
             bid = resp.get("id", "")
             if bid in BOTONES:
                 entrada = BOTONES[bid]
-            elif bid.split(":")[0] in ("prod", "add", "pag", "cat") or bid in ("otro", "carrito", "vaciar", "pedir", "cats", "consulta_si", "consulta_no", "sigo", "nosigo"):
+            elif bid.split(":")[0] in ("prod", "add", "pag", "cat", "pq") or bid in ("otro", "carrito", "vaciar", "pedir", "cats", "consulta_si", "consulta_no", "sigo", "nosigo", "pqduda"):
                 accion = bid
                 entrada = texto
             else:
@@ -2234,15 +2181,6 @@ def procesar_mensaje(msg, perfil=""):
         registrar(numero, "cliente", tipo_guardado, texto, archivo=archivo, nombre_archivo=nombre_archivo)
         if perfil:
             marcar(numero, perfil=perfil[:60])
-
-        if tipo in ("text", "interactive") and normalizar(texto) in FRASES_BAJA:
-            marcar(numero, no_avisos=1)
-            ok_b, wamid_b, _ = enviar_texto(numero, TEXTO_BAJA)
-            registrar(numero, "bot", "text", TEXTO_BAJA, wamid=wamid_b, estado="sent" if ok_b else "")
-            evento("baja_avisos")
-            return
-        if tipo in ("text", "interactive") and texto:
-            auto_etiquetar(numero, texto)
 
         if bot_callado(conv(numero)):
             return  # ya lo atiende una persona: el bot se queda callado
@@ -2528,7 +2466,6 @@ def api_conversaciones():
         "pide_vendedor": bool(c["pide_vendedor"]),
         "atiende": c["atiende"],
         "espera_min": int((ahora_ts - c["pide_desde"]) // 60) if c["pide_vendedor"] else 0,
-        "etiquetas": etiquetas_de(c),
     } for c in filas])
 
 
@@ -2555,8 +2492,6 @@ def api_conversacion(numero):
         "pide_vendedor": bool(c["pide_vendedor"]),
         "atiende": c["atiende"],
         "ventana": ventana_abierta(c),
-        "etiquetas": etiquetas_de(c),
-        "no_avisos": bool(c["no_avisos"]),
         "pedidos": n_pedidos,
         "mensajes": [{
             "id": m["id"], "quien": m["quien"], "tipo": m["tipo"], "texto": m["texto"],
@@ -2604,89 +2539,6 @@ def api_enviar():
     registrar(numero, "vendedor", "text", texto, wamid=wamid, estado="sent", autor=quien())
     _despues_de_enviar(numero)
     return jsonify({"ok": True})
-
-
-@app.route("/api/etiquetas")
-@requiere_login
-def api_etiquetas():
-    """Todas las etiquetas en uso, con cuántos clientes tiene cada una y cuántos pueden recibir un aviso ahora."""
-    with tx() as con:
-        filas = con.execute("SELECT * FROM conversaciones").fetchall()
-    cuenta = {}
-    for c in filas:
-        for e in etiquetas_de(c):
-            d = cuenta.setdefault(normalizar(e), {"etiqueta": e, "total": 0, "ahora": 0})
-            d["total"] += 1
-            if not c["no_avisos"] and ventana_abierta(c):
-                d["ahora"] += 1
-    return jsonify(sorted(cuenta.values(), key=lambda d: (-d["total"], d["etiqueta"].lower())))
-
-
-@app.route("/api/etiquetas", methods=["POST"])
-@requiere_login
-def api_etiquetas_editar():
-    datos = request.get_json(silent=True) or {}
-    numero = str(datos.get("numero", ""))
-    if not numero_valido(numero) or conv(numero) is None:
-        return jsonify({"ok": False, "error": "La conversación no existe"}), 404
-    if datos.get("quitar"):
-        quitar_etiqueta(numero, str(datos["quitar"]))
-    if datos.get("agregar"):
-        if not limpiar_etiqueta(datos["agregar"]):
-            return jsonify({"ok": False, "error": "Escribí la etiqueta"}), 400
-        if not poner_etiqueta(numero, datos["agregar"]):
-            c = conv(numero)
-            if len(etiquetas_de(c)) >= MAX_ETIQUETAS:
-                return jsonify({"ok": False, "error": f"Máximo {MAX_ETIQUETAS} etiquetas por cliente"}), 400
-    return jsonify({"ok": True, "etiquetas": etiquetas_de(conv(numero))})
-
-
-@app.route("/api/avisos/destinatarios")
-@requiere_admin
-def api_avisos_destinatarios():
-    et = limpiar_etiqueta(request.args.get("etiqueta", ""))
-    if not et:
-        return jsonify({"ok": False, "error": "Elegí una etiqueta"}), 400
-    ok, fuera, baja = clientes_con_etiqueta(et)
-    return jsonify({"ok": True, "ahora": len(ok), "fuera": len(fuera), "baja": len(baja), "tope": AVISO_MAX})
-
-
-@app.route("/api/avisos/estado")
-@requiere_admin
-def api_avisos_estado():
-    return jsonify({k: _aviso[k] for k in ("corriendo", "total", "enviados", "fallidos", "etiqueta")})
-
-
-@app.route("/api/avisos", methods=["POST"])
-@requiere_admin
-def api_avisos():
-    """Manda un aviso (texto + foto de un producto) a los clientes con una etiqueta que escribieron en las últimas 24 hs."""
-    datos = request.get_json(silent=True) or {}
-    et = limpiar_etiqueta(datos.get("etiqueta", ""))
-    texto = str(datos.get("texto", "")).strip()
-    clave = str(datos.get("clave", ""))
-    if not et or not texto:
-        return jsonify({"ok": False, "error": "Falta la etiqueta o el mensaje"}), 400
-    if len(texto) > 900:
-        return jsonify({"ok": False, "error": "Mensaje demasiado largo (máximo 900 letras)"}), 400
-    prod = None
-    if clave:
-        prod = next((x for x in catalogo_todo(True) if x["clave"] == clave), None)
-        if prod is None:
-            return jsonify({"ok": False, "error": "No encontré ese producto."}), 404
-    ok, fuera, baja = clientes_con_etiqueta(et)
-    if not ok:
-        return jsonify({"ok": False, "error": "Ningún cliente con esa etiqueta puede recibir un aviso ahora "
-                        f"({len(fuera)} pasaron las 24 hs y {len(baja)} pidieron no recibir avisos)."}), 409
-    with _aviso_lock:
-        if _aviso["corriendo"]:
-            return jsonify({"ok": False, "error": "Ya hay un aviso saliendo. Esperá a que termine."}), 409
-        destinos = ok[:AVISO_MAX]
-        _aviso.update(corriendo=True, total=len(destinos), enviados=0, fallidos=0, etiqueta=et)
-        hilo = threading.Thread(target=_enviar_aviso, args=(destinos, texto, prod, quien()), daemon=True)
-        _aviso["hilo"] = hilo
-        hilo.start()
-    return jsonify({"ok": True, "enviando": len(destinos), "recortado": len(ok) > len(destinos), "fuera": len(fuera), "baja": len(baja)})
 
 
 OFFICE_MODERNO = (  # carpeta interna del .zip -> (extensión, tipo MIME)
@@ -2804,11 +2656,17 @@ def api_enviar_producto():
     if extra:
         desc = desc[:max(0, 1024 - len(cabeza) - len(extra) - 6)]  # el pie de foto de WhatsApp llega hasta 1024
     caption = cabeza + (f"\n{desc}" if desc else "") + (f"\n\n{extra}" if extra else "")
+    botones = botones_producto_vendedor(p)
+    pie_botones = "\n🔘 " + " · ".join(t for _, t in botones)
     if p.get("foto"):
-        ok, wamid, error = enviar_foto(numero, p["origen"], p["foto"], caption)
+        ok, wamid, error = enviar_foto(numero, p["origen"], p["foto"], caption, botones)
+        mostrado = caption + pie_botones
+        if not ok:  # si Meta no acepta la tarjeta con botones, va la foto sola
+            ok, wamid, error = enviar_foto(numero, p["origen"], p["foto"], caption)
+            mostrado = caption
         if not ok:
             return jsonify({"ok": False, "error": error or "No se pudo enviar la foto"}), 502
-        registrar(numero, "vendedor", "image", caption, archivo=f"{p['origen']}/{p['foto']}",
+        registrar(numero, "vendedor", "image", mostrado, archivo=f"{p['origen']}/{p['foto']}",
                   wamid=wamid, estado="sent", autor=quien())
         for f in (p.get("extras") or [])[:MAX_FOTOS_PRODUCTO - 1]:
             ok2, wamid2, error2 = enviar_foto(numero, "m", f, "")
@@ -2817,10 +2675,14 @@ def api_enviar_producto():
             else:
                 log.warning("No pude mandar la foto extra %s (%s)", f, error2)
     else:
-        ok, wamid, error = enviar_texto(numero, caption)
+        ok, wamid, error = enviar_botones(numero, caption, botones)
+        mostrado = caption + pie_botones
+        if not ok:
+            ok, wamid, error = enviar_texto(numero, caption)
+            mostrado = caption
         if not ok:
             return jsonify({"ok": False, "error": error}), 502
-        registrar(numero, "vendedor", "text", caption, wamid=wamid, estado="sent", autor=quien())
+        registrar(numero, "vendedor", "text", mostrado, wamid=wamid, estado="sent", autor=quien())
     evento("producto_enviado_vendedor", clave)
     _despues_de_enviar(numero)
     return jsonify({"ok": True})
@@ -3071,13 +2933,7 @@ def api_catalogo_activo():
         else:
             con.execute("UPDATE productos SET activo=?, oculto=0, ts=? WHERE clave=?", (activo, time.time(), clave))
     catalogo_actual(True)
-    interesados, nombre = 0, ""
-    if activo:
-        prod = next((x for x in catalogo_todo() if x["clave"] == clave), None)
-        if prod:
-            nombre = limpiar_etiqueta(prod["nombre"])
-            interesados = len(clientes_con_etiqueta(nombre)[0])
-    return jsonify({"ok": True, "activo": bool(activo), "interesados": interesados, "etiqueta": nombre})
+    return jsonify({"ok": True, "activo": bool(activo)})
 
 
 def _celda_texto(ws, ref, valor):
@@ -3572,7 +3428,7 @@ a.archivo{display:inline-block;padding:6px 10px;background:var(--verde);color:#f
 .adjuntar{cursor:pointer;font-size:22px;padding:0 6px;display:flex;align-items:center}
 #toast{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);background:#323232;color:#fff;padding:10px 16px;border-radius:8px;max-width:90vw;z-index:20;font-size:14px}
 #toast.malo{background:#b00020}
-#modal,#modalCat,#modalAv,#modalFondo,#modalFoto,#modalWeb{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+#modal,#modalCat,#modalFondo,#modalFoto,#modalWeb{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
 .caja{background:#fff;border-radius:10px;max-width:520px;width:100%;max-height:90vh;overflow-y:auto;padding:18px}
 .caja h2{margin:0 0 6px}
 .caja h3{margin:16px 0 4px;font-size:15px}
@@ -3599,12 +3455,6 @@ button.mini{padding:4px 10px;font-size:13px}
  #inputNombre{width:110px}
  .msg{max-width:90%}
 }
-.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
-.chip{display:inline-block;background:#e7f3ef;color:#075e54;border-radius:10px;padding:1px 8px;font-size:11px}
-#etqFila{background:#f7f8fa;padding:5px 12px;display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--borde);flex-wrap:wrap;font-size:13px}
-#etqFila .chip{font-size:12px;padding:2px 8px}
-#etqFila .chip button{background:none;border:0;color:#075e54;padding:0 0 0 4px;cursor:pointer;font-size:12px}
-#etqNueva{padding:3px 8px;border:1px solid #ccc;border-radius:10px;font:inherit;font-size:12px;width:130px}
 .cuentas{background:#f0f2f5;border-radius:8px;padding:8px 10px;font-size:14px;margin:8px 0}
 .prevfoto{max-width:100%;max-height:260px;display:block;margin:8px auto;border-radius:8px}
 .prevarch{background:#f0f2f5;border-radius:8px;padding:14px;margin:8px 0;text-align:center}
@@ -3623,7 +3473,6 @@ button.mini{padding:4px 10px;font-size:13px}
  <span class="der">
   <button class="ghost" id="btnSonido">🔕 Sonido: no</button>
   <button class="ghost oculto" id="btnAjustes">⚙️ Ajustes</button>
-  <button class="ghost oculto" id="btnAvisos" title="Mandar un aviso con foto a los clientes con una etiqueta">📣 Avisar</button>
   <button class="ghost oculto" id="btnWeb" title="Editar la página web de la ferretería">🌐 Página web</button>
   <button class="ghost" id="btnFondo" title="Cambiar el fondo del chat">🎨 Fondo</button>
   <button class="ghost" id="btnCatalogo">📦 Catálogo</button>
@@ -3634,7 +3483,7 @@ button.mini{padding:4px 10px;font-size:13px}
 <div id="main">
  <aside id="colLista">
   <div class="filtros">
-   <input type="search" id="buscar" placeholder="Buscar por nombre, número o etiqueta...">
+   <input type="search" id="buscar" placeholder="Buscar por nombre o número...">
    <label class="chk"><input type="checkbox" id="soloPend"> Solo los que esperan vendedor <span id="cuentaPend"></span></label>
   </div>
   <div id="lista"></div>
@@ -3651,12 +3500,6 @@ button.mini{padding:4px 10px;font-size:13px}
     <button class="sec oculto" id="btnExcel" title="Descargar el último pedido en Excel">📥 Pedido Excel</button>
     <button class="sec oculto" id="devolver">Devolver al bot</button>
     <button class="peligro oculto" id="btnBorrarChat" title="Borrar esta conversación del panel">🗑 Borrar chat</button>
-   </div>
-   <div id="etqFila">
-    <span>🏷</span><span id="etqChips"></span>
-    <input type="text" id="etqNueva" list="etqLista" placeholder="+ etiqueta (Enter)" maxlength="24" autocomplete="off">
-    <datalist id="etqLista"></datalist>
-    <span id="avisoBaja" class="suave oculto">🚫 Pidió no recibir avisos</span>
    </div>
    <div id="avisoVentana" class="oculto">⏳ Pasaron más de 24 hs desde el último mensaje del cliente: WhatsApp no deja escribirle primero. Esperá a que él escriba.</div>
    <div id="msgs"></div>
@@ -3714,23 +3557,6 @@ button.mini{padding:4px 10px;font-size:13px}
  <label for="fotoTexto">Texto que sale junto con el archivo (ej: el precio)</label>
  <textarea id="fotoTexto" maxlength="1000"></textarea>
  <div class="acciones"><button id="fotoEnviar">Enviar</button><button class="sec" id="fotoCancelar">Cancelar</button></div>
-</div></div>
-<div id="modalAv" class="oculto"><div class="caja">
- <h2>📣 Avisar a clientes</h2>
- <p class="suave">Mandá un aviso con la foto de un producto a los clientes que preguntaron por él (o por la etiqueta que elijas).</p>
- <div id="avCampos">
-  <label for="avEtiqueta">¿A quiénes? (etiqueta)</label>
-  <select id="avEtiqueta"></select>
-  <div id="avCuentas" class="cuentas"></div>
-  <label for="avProducto">Foto del producto (opcional)</label>
-  <select id="avProducto"><option value="">Sin foto, solo texto</option></select>
-  <label for="avTexto">Mensaje (no pongas precios)</label>
-  <textarea id="avTexto" maxlength="900"></textarea>
-  <div class="suave">Al final se agrega solo: «Para no recibir más avisos, respondé BAJA».</div>
- </div>
- <p class="suave">WhatsApp solo deja escribirle primero a quien te escribió en las últimas 24 hs. A los demás no les llega: para eso hace falta una plantilla aprobada por Meta.</p>
- <div class="acciones"><button id="avEnviar">📣 Enviar aviso</button><button class="sec" id="avCerrar">Cerrar</button></div>
- <div id="avEstado" class="suave"></div>
 </div></div>
 <div id="modalWeb" class="oculto"><div class="caja">
  <h2>🌐 Página web</h2>
@@ -3875,7 +3701,7 @@ function pintarLista() {
   const solo = $("soloPend").checked;
   const caja = $("lista");
   vaciar(caja);
-  const filas = datosLista.filter(c => (!solo || c.pide_vendedor) && (!q || norm(c.titulo + " " + c.numero + " " + (c.etiquetas || []).join(" ")).includes(q)));
+  const filas = datosLista.filter(c => (!solo || c.pide_vendedor) && (!q || norm(c.titulo + " " + c.numero).includes(q)));
   if (!filas.length) {
     caja.appendChild(el("div", "vacio", datosLista.length ? "No hay resultados." : "Todavía no hay mensajes."));
     return;
@@ -3892,11 +3718,6 @@ function pintarLista() {
     if (c.pide_vendedor) marca = "🔔 Espera" + (c.espera_min ? " hace " + c.espera_min + " min" : "") + " · ";
     else if (c.humano) marca = "👤 " + (c.atiende ? c.atiende + ": " : "");
     item.appendChild(el("div", "prev", marca + c.texto));
-    if (c.etiquetas && c.etiquetas.length) {
-      const ch = el("div", "chips");
-      c.etiquetas.slice(0, 4).forEach(e => ch.appendChild(el("span", "chip", e)));
-      item.appendChild(ch);
-    }
     item.addEventListener("click", () => abrir(c.numero));
     caja.appendChild(item);
   });
@@ -4040,8 +3861,6 @@ async function cargarChat(bajar) {
     $("btnAceptar").classList.toggle("oculto", !(d.humano && d.pide_vendedor));
     $("devolver").classList.toggle("oculto", !d.humano);
     $("btnExcel").classList.toggle("oculto", !d.pedidos);
-    pintarEtiquetas(d.etiquetas || [], num);
-    $("avisoBaja").classList.toggle("oculto", !d.no_avisos);
     ventanaAbierta = d.ventana;
     $("avisoVentana").classList.toggle("oculto", d.ventana);
     actualizarControles();
@@ -4346,11 +4165,6 @@ function pintarCatalogo() {
     pa.addEventListener("click", async () => {
       const rr = await api("/api/catalogo/activo", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clave: p.clave, activo: !p.activo }) });
       if (!(rr.ok && rr.data && rr.data.ok)) toast((rr.data && rr.data.error) || "No se pudo cambiar", true);
-      else if (rr.data.interesados > 0 && esAdmin && confirm("Hay " + rr.data.interesados + " cliente(s) que preguntaron por " + p.nombre + " y pueden recibir un aviso ahora.\n\n¿Querés avisarles que ya lo tenés?")) {
-        $("modalCat").classList.add("oculto");
-        $("avTexto").value = "";
-        abrirAvisos(rr.data.etiqueta, p.clave).catch(() => {});
-      }
       cargarCatalogo().catch(() => {});
     });
     const bo = el("button", "sec mini", "Borrar");
@@ -4533,105 +4347,6 @@ async function refrescarRapidas() {
 }
 
 
-/* ---------- etiquetas de clientes ---------- */
-let etqActuales = "";
-function pintarEtiquetas(lista, num) {
-  const clave = num + "|" + lista.join("|");
-  if (clave === etqActuales) return;
-  etqActuales = clave;
-  const caja = $("etqChips");
-  vaciar(caja);
-  lista.forEach(e => {
-    const c = el("span", "chip", e);
-    const x = el("button", "", "✕"); x.type = "button"; x.title = "Quitar etiqueta";
-    x.addEventListener("click", async () => {
-      const r = await api("/api/etiquetas", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ numero: actual, quitar: e }) });
-      if (r.ok && r.data && r.data.ok) { etqActuales = ""; cargarChat(false).catch(() => {}); cargarLista().catch(() => {}); }
-    });
-    c.appendChild(x);
-    caja.appendChild(c);
-  });
-}
-async function cargarSugerenciasEtq() {
-  const r = await api("/api/etiquetas");
-  if (!r.ok || !Array.isArray(r.data)) return [];
-  const dl = $("etqLista"); vaciar(dl);
-  r.data.forEach(d => { const o = el("option"); o.value = d.etiqueta; dl.appendChild(o); });
-  return r.data;
-}
-$("etqNueva").addEventListener("focus", () => { cargarSugerenciasEtq().catch(() => {}); });
-$("etqNueva").addEventListener("keydown", async e => {
-  if (e.key !== "Enter") return;
-  e.preventDefault();
-  const v = $("etqNueva").value.trim();
-  if (!v || !actual) return;
-  const r = await api("/api/etiquetas", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ numero: actual, agregar: v }) });
-  if (r.ok && r.data && r.data.ok) { $("etqNueva").value = ""; etqActuales = ""; cargarChat(false).catch(() => {}); cargarLista().catch(() => {}); }
-  else toast((r.data && r.data.error) || "No se pudo agregar", true);
-});
-
-/* ---------- avisos a clientes ---------- */
-let avTimer = null;
-async function avContar() {
-  const et = $("avEtiqueta").value;
-  const caja = $("avCuentas"); vaciar(caja);
-  if (!et) { caja.textContent = "Todavía no hay clientes etiquetados."; return; }
-  const r = await api("/api/avisos/destinatarios?etiqueta=" + encodeURIComponent(et));
-  if (!(r.ok && r.data && r.data.ok)) { caja.textContent = "No se pudo contar."; return; }
-  const d = r.data;
-  caja.appendChild(el("div", "", "✅ Les llega ahora: " + d.ahora + (d.ahora > d.tope ? " (se mandan los primeros " + d.tope + ")" : "")));
-  caja.appendChild(el("div", "suave", "⏳ Pasaron 24 hs (no les llega): " + d.fuera));
-  if (d.baja) caja.appendChild(el("div", "suave", "🚫 Pidieron no recibir avisos: " + d.baja));
-}
-async function abrirAvisos(etiqueta, clave) {
-  $("modalAv").classList.remove("oculto");
-  vaciar($("avEstado"));
-  const [tags, cat] = await Promise.all([api("/api/etiquetas"), api("/api/catalogo")]);
-  const sel = $("avEtiqueta"); vaciar(sel);
-  (tags.ok && Array.isArray(tags.data) ? tags.data : []).forEach(d => {
-    const o = el("option", "", d.etiqueta + " (" + d.total + " clientes · " + d.ahora + " ahora)");
-    o.value = d.etiqueta; sel.appendChild(o);
-  });
-  if (etiqueta) sel.value = etiqueta;
-  const ps = $("avProducto"); vaciar(ps);
-  const o0 = el("option", "", "Sin foto, solo texto"); o0.value = ""; ps.appendChild(o0);
-  (cat.ok && Array.isArray(cat.data) ? cat.data : []).filter(p => p.activo).forEach(p => {
-    const o = el("option", "", p.nombre); o.value = p.clave; ps.appendChild(o);
-  });
-  if (clave) ps.value = clave;
-  else if (sel.value) { const o = Array.from(ps.options).find(x => norm(x.textContent) === norm(sel.value)); if (o) ps.value = o.value; }
-  if (!$("avTexto").value.trim() || etiqueta) {
-    const nom = ps.selectedOptions[0] && ps.value ? ps.selectedOptions[0].textContent : (etiqueta || "ese producto");
-    $("avTexto").value = "¡Hola! 👋 Te avisamos que ya tenemos " + nom + ". Si querés, te armamos el presupuesto 😉";
-  }
-  avContar().catch(() => {});
-}
-$("btnAvisos").addEventListener("click", () => abrirAvisos().catch(() => {}));
-$("avEtiqueta").addEventListener("change", () => {
-  const o = Array.from($("avProducto").options).find(x => norm(x.textContent) === norm($("avEtiqueta").value));
-  if (o) $("avProducto").value = o.value;
-  avContar().catch(() => {});
-});
-$("avCerrar").addEventListener("click", () => { $("modalAv").classList.add("oculto"); clearInterval(avTimer); });
-async function avSeguir() {
-  const r = await api("/api/avisos/estado");
-  if (!(r.ok && r.data)) return;
-  const d = r.data, e = $("avEstado");
-  e.textContent = d.corriendo ? "Enviando… " + d.enviados + " de " + d.total
-    : "Listo: " + d.enviados + " enviados" + (d.fallidos ? " · " + d.fallidos + " no salieron" : "") + ".";
-  if (!d.corriendo) { clearInterval(avTimer); $("avEnviar").disabled = false; cargarLista().catch(() => {}); }
-}
-$("avEnviar").addEventListener("click", async () => {
-  const et = $("avEtiqueta").value, texto = $("avTexto").value.trim();
-  if (!et || !texto) { toast("Elegí la etiqueta y escribí el mensaje", true); return; }
-  if (!confirm("¿Mandar este aviso a los clientes con la etiqueta «" + et + "» que pueden recibirlo ahora?\n\nNo se puede deshacer.")) return;
-  $("avEnviar").disabled = true;
-  const r = await api("/api/avisos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ etiqueta: et, texto, clave: $("avProducto").value }) });
-  if (!(r.ok && r.data && r.data.ok)) { $("avEnviar").disabled = false; toast((r.data && r.data.error) || "No se pudo enviar", true); return; }
-  $("avEstado").textContent = "Enviando… 0 de " + r.data.enviando;
-  clearInterval(avTimer); avTimer = setInterval(() => avSeguir().catch(() => {}), 1500);
-});
-
 /* ---------- fondo del chat ---------- */
 const FONDOS = [
   ["Original", "#efeae2"], ["Verde suave", "#d9f0e3"], ["Celeste", "#dbeafe"], ["Rosa", "#fde4ec"],
@@ -4735,7 +4450,7 @@ $("webPortadaQuitar").addEventListener("click", async () => {
 api("/api/config").then(r => {
   if (!r.ok || !r.data) return;
   $("quienSoy").textContent = "👤 " + (r.data.nombre || "");
-  if (r.data.rol === "admin") { esAdmin = true; $("btnAjustes").classList.remove("oculto"); $("btnAvisos").classList.remove("oculto"); $("btnWeb").classList.remove("oculto"); $("btnBorrarChat").classList.remove("oculto"); }
+  if (r.data.rol === "admin") { esAdmin = true; $("btnAjustes").classList.remove("oculto"); $("btnWeb").classList.remove("oculto"); $("btnBorrarChat").classList.remove("oculto"); }
   $("modoDb").textContent = r.data.db === "supabase" ? "🟢 Datos guardados en Supabase" : "⚠️ Base temporal: se borra al reiniciar";
   pintarRapidas(r.data);
 }).catch(() => {});
@@ -4948,6 +4663,16 @@ h1{font-family:var(--display);font-weight:800;font-size:clamp(2.3rem,5.6vw,4rem)
 .pie{padding:28px 0 36px;color:var(--suave);font-size:.9rem;background:var(--blanco);border-top:1px solid var(--linea)}
 .pie .contenedor{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 
+/* ---------- foto ampliada ---------- */
+button.tile{border:0;padding:0;cursor:zoom-in;font:inherit;color:inherit}
+#visor{width:min(780px,100% - 24px)}
+.visor-barra{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 12px 12px 18px}
+.visor-barra b{font-family:var(--display);font-size:1.15rem;letter-spacing:-.01em;overflow-wrap:anywhere}
+.visor-barra button{width:40px;height:40px;border:0;border-radius:50%;background:var(--tile);display:grid;place-items:center;flex:none}
+#visorImg{display:block;width:100%;max-height:68vh;object-fit:contain;background:var(--tile)}
+.visor-pie{padding:14px 18px 18px}
+.visor-pie .btn-solido{width:100%}
+
 /* ---------- ventana demo de WhatsApp ---------- */
 dialog{border:0;padding:0;border-radius:var(--r-grande);width:min(420px,100% - 24px);background:var(--blanco);box-shadow:0 30px 80px -20px rgba(13,32,56,.5);overflow:hidden}
 dialog::backdrop{background:rgba(13,32,56,.55)}
@@ -5137,6 +4862,11 @@ dialog::backdrop{background:rgba(13,32,56,.55)}
 </button>
 
 <script type="application/json" id="datos">__DATOS_JSON__</script>
+<dialog id="visor" aria-labelledby="visorNombre">
+  <div class="visor-barra"><b id="visorNombre"></b><button type="button" id="visorCerrar" aria-label="Cerrar la foto"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <img id="visorImg" alt="">
+  <div class="visor-pie"><button class="btn-solido" id="visorAgregar" type="button"></button></div>
+</dialog>
 <dialog id="demoWA" aria-labelledby="demoTitulo">
   <div class="wa-cabeza">
     <span class="wa-avatar"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="12" height="6" rx="1.5"/><path d="M10 9v12"/></svg></span>
@@ -5265,10 +4995,11 @@ function pintarHorarios(){
 /* ===== Catálogo ===== */
 var tarjetas = {};   /* id -> {raiz, accion} */
 function crearTarjeta(p){
-  var tile = el("span",{class:"tile"}); if(p.f){
+  var tile = p.f ? el("button",{class:"tile",type:"button","aria-label":"Ver la foto de "+p.n+" en grande"}) : el("span",{class:"tile"}); if(p.f){
     var im = el("img",{src:p.f, alt:"", loading:"lazy", decoding:"async"});
-    im.addEventListener("error", function(){ tile.classList.remove("con-foto"); tile.textContent=""; tile.appendChild(icono(iconoDe(p.c))); });
+    im.addEventListener("error", function(){ p.f=""; tile.classList.remove("con-foto"); tile.textContent=""; tile.removeAttribute("aria-label"); tile.tabIndex=-1; tile.appendChild(icono(iconoDe(p.c))); });
     tile.classList.add("con-foto"); tile.appendChild(im);
+    tile.addEventListener("click", function(){ if(p.f) abrirVisor(p); });
   } else tile.appendChild(icono(iconoDe(p.c)));
   var accion = el("div",{class:"prod-accion"});
   var raiz = el("article",{class:"prod"},[
@@ -5414,6 +5145,12 @@ $("enviar").addEventListener("click", function(){
   if(!NUMERO_WHATSAPP){ $("demoBurbuja").textContent = m; $("demoTexto").textContent = "Todavía falta cargar el número de WhatsApp en el panel (🌐 Página web). Cuando esté, este botón abre el chat directo."; $("demoWA").showModal(); return; }
   window.location.href = "https://wa.me/"+encodeURIComponent(NUMERO_WHATSAPP)+"?text="+encodeURIComponent(m);
 });
+var visorProd = null;
+function actualizarVisor(){ if(visorProd) $("visorAgregar").textContent = cantidadDe(visorProd.id)>0 ? "Sumar uno más a mi pedido" : "Agregar a mi pedido"; }
+function abrirVisor(p){ visorProd = p; $("visorNombre").textContent = p.n; var im=$("visorImg"); im.src = p.f; im.alt = p.n; actualizarVisor(); $("visor").showModal(); }
+$("visorCerrar").addEventListener("click", function(){ $("visor").close(); });
+$("visor").addEventListener("click", function(e){ if(e.target===this) this.close(); });
+$("visorAgregar").addEventListener("click", function(){ if(visorProd){ cambiar(visorProd.id, visorProd.n, +1); } $("visor").close(); });
 $("demoCerrar").addEventListener("click", function(){ $("demoWA").close(); });
 $("demoWA").addEventListener("click", function(e){ if(e.target===this) this.close(); });
 
