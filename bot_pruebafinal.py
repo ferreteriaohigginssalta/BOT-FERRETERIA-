@@ -4545,6 +4545,7 @@ h1{font-family:var(--display);font-weight:800;font-size:clamp(2.3rem,5.6vw,4rem)
 
 .categorias{display:flex;gap:8px;overflow-x:auto;padding:16px 2px 6px;margin:0 -2px;scrollbar-width:none}
 .categorias::-webkit-scrollbar{display:none}
+@media (min-width:1021px){.categorias{flex-wrap:wrap;overflow:visible}}
 .chip{display:inline-flex;align-items:center;gap:8px;height:42px;padding:0 16px 0 12px;border:1.5px solid var(--linea);background:var(--blanco);border-radius:999px;font-weight:600;font-size:.94rem;white-space:nowrap;flex:none}
 .chip svg.ico{width:19px;height:19px}
 .chip:hover{border-color:#B9C3D1}
