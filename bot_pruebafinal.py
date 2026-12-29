@@ -1,5 +1,5 @@
 """
-Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 21: página nueva con logo grande, carrito arriba, ofertas semanales y descripciones; todo editable desde el panel)
+Bot de WhatsApp de la ferretería + panel web para vendedores  (versión 22: "ok/gracias" no cuenta como pendiente y vuelve al bot a la hora. Versión 21: página nueva con logo grande, carrito arriba, ofertas semanales y descripciones; todo editable desde el panel)
 
 VARIABLES DE ENTORNO (en Render: Environment)
   WHATSAPP_TOKEN   token permanente de Meta                          (obligatoria)
@@ -1759,7 +1759,7 @@ def _num_env(nombre, defecto):
 
 ESPERA_OCUPADOS_MIN = _num_env("ESPERA_OCUPADOS_MIN", "8")    # sin respuesta del vendedor a los 8 min: aviso al cliente (0 = apagado)
 REAVISO_OCUPADOS_MIN = _num_env("REAVISO_OCUPADOS_MIN", "30")  # y no se repite antes de 30 min
-VOLVER_BOT_HORAS = _num_env("VOLVER_BOT_HORAS", "3")           # el vendedor ya contestó y pasaron 3 hs: vuelve al bot (0 = apagado)
+VOLVER_BOT_HORAS = _num_env("VOLVER_BOT_HORAS", "1")           # el vendedor ya contestó y pasó 1 h: vuelve al bot (0 = apagado)
 VOLVER_BOT_SIN_RESPUESTA_HORAS = _num_env("VOLVER_BOT_SIN_RESPUESTA_HORAS", "6")  # el cliente sigue sin respuesta a las 6 hs: vuelve al bot
 TEXTO_OCUPADOS = "Nuestros vendedores están ocupados atendiendo a otros clientes 🙏 En breve te responden por acá."
 TEXTO_DEMORA = "Disculpá la demora 🙏 Mientras tanto te sigo ayudando yo."
@@ -1851,6 +1851,11 @@ def revisar_atencion(ahora_ts=None):
                 fila = con.execute("SELECT MAX(ts) AS t FROM mensajes WHERE numero=? AND quien='vendedor'", (numero,)).fetchone()
             ult_vendedor = (fila["t"] or 0) if fila else 0
             sin_respuesta = c["ultimo_cliente"] > ult_vendedor
+            if sin_respuesta:  # "ok", "gracias", "ahora voy"... no necesitan respuesta: no cuenta como pendiente
+                with tx() as con:
+                    f2 = con.execute("SELECT texto, tipo FROM mensajes WHERE numero=? AND quien='cliente' ORDER BY ts DESC LIMIT 1", (numero,)).fetchone()
+                if f2 and f2["tipo"] == "text" and es_cierre(f2["texto"]):
+                    sin_respuesta = False
             if sin_respuesta:
                 espera = ahora_ts - c["ultimo_cliente"]
                 if (ESPERA_OCUPADOS_MIN > 0 and espera >= ESPERA_OCUPADOS_MIN * 60 and ventana_abierta(c)
